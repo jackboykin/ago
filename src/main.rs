@@ -20,6 +20,8 @@ ago: what earlier sessions said, and how long ago.
     ago <words>         search every session of this repository
     ago @<id>           outline a session: what was asked, and its last reply
     ago @<id>:<line>    one line whole, tool output included, with its neighbors
+    ago -r @<id>        go on with a session in claude: one from another
+                        machine, or one claude has deleted, starts a fork here
       -a                every repository
       -n <count>        sessions to show (default 5)
 
@@ -52,6 +54,7 @@ const ARGS: [&str; 12] = [
 
 struct Options {
     everywhere: bool,
+    resume: bool,
     count: usize,
     asking: String,
     host: String,
@@ -77,6 +80,7 @@ struct Session {
 fn main() -> ExitCode {
     let mut opts = Options {
         everywhere: false,
+        resume: false,
         count: 5,
         asking: String::new(),
         host: host(),
@@ -91,6 +95,7 @@ fn main() -> ExitCode {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-a" => opts.everywhere = true,
+            "-r" => opts.resume = true,
             "-n" => {
                 opts.count = args
                     .next()
@@ -119,17 +124,19 @@ fn main() -> ExitCode {
         PathBuf::from,
     );
 
-    mirror(
-        &dir("CLAUDE_CONFIG_DIR", ".claude").join("projects"),
-        &store.join(&opts.host).join("claude"),
-    );
+    let claude = dir("CLAUDE_CONFIG_DIR", ".claude").join("projects");
+    let mine = store.join(&opts.host).join("claude");
+    mirror(&claude, &mine);
     let (sessions, grown) = derive(&store, &cache);
     opts.root = observe(&store, &mut opts, &sessions, &grown);
 
-    let out = match words.first() {
-        None => tail(&sessions, &opts),
-        Some(at) if at.starts_with('@') => read(&sessions, &opts, &at[1..]),
-        Some(_) => search(&sessions, &opts, &words),
+    let at = words.first().and_then(|w| w.strip_prefix('@'));
+    let out = match at {
+        Some(at) if opts.resume => resume(&sessions, &opts, at, &mine, &claude),
+        _ if opts.resume => Err("which session? ago -r @<id>".into()),
+        Some(at) => read(&sessions, &opts, at),
+        None if words.is_empty() => tail(&sessions, &opts),
+        None => search(&sessions, &opts, &words),
     };
     match out {
         Ok(out) => {
@@ -964,14 +971,91 @@ fn tail(sessions: &[Session], opts: &Options) -> Result<String, String> {
     Ok(out)
 }
 
+fn named<'a>(sessions: &'a [Session], id: &str) -> Result<&'a Session, String> {
+    let mut named = sessions.iter().filter(|s| s.name.starts_with(id));
+    match (named.next(), named.next()) {
+        (Some(s), None) => Ok(s),
+        (None, _) => Err(format!("no session begins with {id}")),
+        _ => Err(format!("more than one session begins with {id}")),
+    }
+}
+
+// Claude resumes a transcript in place, so this machine's own sessions resume
+// from where claude keeps them. Any other is forked from the store, which
+// stays a copy of what its machine wrote: the fork is a new session of this
+// machine's, in its own tree of the session's repository.
+fn resume(
+    sessions: &[Session],
+    opts: &Options,
+    id: &str,
+    mine: &Path,
+    claude: &Path,
+) -> Result<String, String> {
+    let session = named(sessions, id)?;
+    let own = session
+        .raw
+        .strip_prefix(mine)
+        .ok()
+        .map(|within| claude.join(within))
+        .filter(|path| path.is_file());
+    let cwd = session.load().cwd;
+    let trees = opts.repo(&session.host, &cwd).into_iter().flat_map(|repo| {
+        let rest = cwd[repo.top.len()..].trim_start_matches(['/', '\\']);
+        let here = opts
+            .repo(&opts.host, &opts.dir)
+            .filter(|r| r.root == repo.root);
+        let known = opts
+            .repos
+            .iter()
+            .rev()
+            .filter(|r| r.host == opts.host && r.root == repo.root);
+        here.into_iter().chain(known).flat_map(move |r| {
+            [
+                Path::new(&r.top).join(rest).components().collect(),
+                PathBuf::from(&r.top),
+            ]
+        })
+    });
+    let dir = (session.host == opts.host)
+        .then(|| PathBuf::from(&cwd))
+        .into_iter()
+        .chain(trees)
+        .find(|dir| dir.is_dir())
+        .unwrap_or_else(|| PathBuf::from(&opts.dir));
+
+    let mut run = Command::new("claude");
+    run.current_dir(&dir)
+        .arg("--resume")
+        .arg(own.as_ref().unwrap_or(&session.raw));
+    if own.is_none() {
+        run.arg("--fork-session");
+        eprintln!(
+            "ago: {}:@{} goes on as a new session in {}",
+            session.host,
+            session.id(sessions),
+            dir.display()
+        );
+    }
+    Err(format!("claude: {}", replace(run)))
+}
+
+#[cfg(unix)]
+fn replace(mut run: Command) -> io::Error {
+    use std::os::unix::process::CommandExt;
+    run.exec()
+}
+
+#[cfg(not(unix))]
+fn replace(mut run: Command) -> io::Error {
+    match run.status() {
+        Ok(done) => std::process::exit(done.code().unwrap_or(1)),
+        Err(why) => why,
+    }
+}
+
 fn read(sessions: &[Session], opts: &Options, at: &str) -> Result<String, String> {
     let (id, want) = at.split_once(':').unwrap_or((at, ""));
-    let mut named = sessions.iter().filter(|s| s.name.starts_with(id));
-    let session = match (named.next(), named.next()) {
-        (Some(s), None) => s,
-        (None, _) => return Err(format!("no session begins with {id}")),
-        _ => return Err(format!("more than one session begins with {id}")),
-    };
+    let session = named(sessions, id)?;
     let extract = session.load();
     let mut out = format!("{MARK} {}\n", extract.head(sessions, opts));
     let show = |out: &mut String, line: &Line, max: usize| {
