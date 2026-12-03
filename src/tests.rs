@@ -39,10 +39,7 @@ fn extract() {
          {b}\tT2\tagent\tLooking.\x0bA \"quote\", café, 🙂.\n{b}\tT2\ttool\tBash ls {{a,b}}\n{b}\tT2\tedit\t/r/a.go\n\
          {c}\tT3\tout\ta.go\n{d}\tT4\tnote\tthe clock is 100 MHz\n"
     );
-    assert_eq!(
-        String::from_utf8(scan(&transcript()[..], 0, false)).unwrap(),
-        want
-    );
+    assert_eq!(String::from_utf8(scan(&transcript()[..], 0)).unwrap(), want);
 }
 
 #[test]
@@ -70,6 +67,6 @@ fn extend_agrees_with_one_scan() {
     fs::remove_dir_all(&dir).unwrap();
     assert_eq!(
         String::from_utf8(got).unwrap(),
-        String::from_utf8(scan(&raw[..], 0, false)).unwrap()
+        String::from_utf8(scan(&raw[..], 0)).unwrap()
     );
 }

@@ -28,12 +28,16 @@ ago: what earlier sessions said, and how long ago.
 A word matches as written, in either letter case; quote a phrase to keep it
 together. A session is evidence about its day, not about today: each result
 says how old it is and how many commits have landed since.
+
+Every session is also a file under EXTRACTS, named by its id, for rg, sed
+and awk. A line there is offset, time, kind, then the rest is text, split by
+tabs, a newline in the text kept as a vertical tab; rg -n numbers lines as
+ago does. A line holds a whole tool output, so cap what prints: rg -M 300.
 ";
 
 // Every output opens with this, and tool output that opens with it stays out
 // of the extract, so a search never finds an earlier search.
 const MARK: &str = "ago ·";
-const CLIP: usize = 300;
 const WHOLE: usize = usize::MAX;
 
 // The cache is named after this source, so a change to it starts a fresh one.
@@ -107,6 +111,17 @@ fn main() -> ExitCode {
         root: None,
         repos: Vec::new(),
     };
+    let home = env::home_dir().unwrap_or_default();
+    let dir = |var: &str, or: &str| env::var_os(var).map_or_else(|| home.join(or), PathBuf::from);
+    let store = env::var_os("AGO_STORE").map_or_else(
+        || dir("XDG_DATA_HOME", ".local/share").join("ago"),
+        PathBuf::from,
+    );
+    let cache = cache(&env::var_os("AGO_CACHE").map_or_else(
+        || dir("XDG_CACHE_HOME", ".cache").join("ago"),
+        PathBuf::from,
+    ));
+
     let mut words = Vec::new();
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -120,7 +135,7 @@ fn main() -> ExitCode {
                     .unwrap_or(opts.count)
             }
             "-h" | "--help" => {
-                print!("{USAGE}");
+                print!("{}", USAGE.replace("EXTRACTS", &cache.to_string_lossy()));
                 return ExitCode::SUCCESS;
             }
             _ => words.push(arg),
@@ -129,17 +144,6 @@ fn main() -> ExitCode {
     opts.asking = env::var("AGO_SELF")
         .or_else(|_| env::var("CLAUDE_CODE_SESSION_ID"))
         .unwrap_or_default();
-
-    let home = env::home_dir().unwrap_or_default();
-    let dir = |var: &str, or: &str| env::var_os(var).map_or_else(|| home.join(or), PathBuf::from);
-    let store = env::var_os("AGO_STORE").map_or_else(
-        || dir("XDG_DATA_HOME", ".local/share").join("ago"),
-        PathBuf::from,
-    );
-    let cache = cache(&env::var_os("AGO_CACHE").map_or_else(
-        || dir("XDG_CACHE_HOME", ".cache").join("ago"),
-        PathBuf::from,
-    ));
 
     let claude = dir("CLAUDE_CONFIG_DIR", ".claude").join("projects");
     let mine = store.join(&opts.host).join("claude");
@@ -428,7 +432,7 @@ fn extend(s: &Session) -> io::Result<bool> {
     let mut raw = File::open(&s.raw)?;
     let mode = raw.metadata()?.permissions();
     raw.seek(SeekFrom::Start(read))?;
-    let more = scan(BufReader::new(raw), read, false);
+    let more = scan(BufReader::new(raw), read);
     fs::create_dir_all(s.ext.parent().unwrap_or(&s.ext))?;
     let mut out = File::options()
         .write(true)
@@ -483,7 +487,7 @@ fn lines(data: &[u8]) -> impl Iterator<Item = Line<'_>> {
         })
 }
 
-fn scan(mut raw: impl BufRead, start: u64, full: bool) -> Vec<u8> {
+fn scan(mut raw: impl BufRead, start: u64) -> Vec<u8> {
     let (mut out, mut record, mut off) = (String::new(), Vec::new(), start);
     loop {
         record.clear();
@@ -491,7 +495,7 @@ fn scan(mut raw: impl BufRead, start: u64, full: bool) -> Vec<u8> {
             Ok(n) if record.ends_with(b"\n") => off += n as u64,
             _ => return out.into_bytes(),
         }
-        let said = events(&record, full);
+        let said = events(&record);
         for (kind, text) in &said.events {
             if start == 0 && out.is_empty() && !said.cwd.is_empty() {
                 writeln!(out, "{off}\t{}\tat\t{}", said.when, said.cwd).ok();
@@ -505,30 +509,21 @@ fn scan(mut raw: impl BufRead, start: u64, full: bool) -> Vec<u8> {
 struct Said {
     when: String,
     cwd: String,
-    full: bool,
     events: Vec<(String, String)>,
 }
 
 impl Said {
-    fn add(&mut self, kind: &str, text: &str, max: usize) {
+    fn add(&mut self, kind: &str, text: &str) {
         let text = text.replace('\r', "");
-        let text = text.trim_start();
-        let text = if self.full || text.len() <= max {
-            text.trim_end().into()
-        } else {
-            cut(text, max)
-        };
+        let text = text.trim();
         if !text.is_empty() {
             self.events.push((kind.into(), text.replace('\n', "\x0b")));
         }
     }
 }
 
-fn events(record: &[u8], full: bool) -> Said {
-    let mut said = Said {
-        full,
-        ..Said::default()
-    };
+fn events(record: &[u8]) -> Said {
+    let mut said = Said::default();
     let (mut kind, mut text, mut role, mut message) = (String::new(), &b""[..], &b""[..], &b""[..]);
     let (mut skip, mut side) = (false, false);
     for (key, v) in members(record) {
@@ -545,7 +540,7 @@ fn events(record: &[u8], full: bool) -> Said {
         }
     }
     if !kind.is_empty() {
-        said.add(&kind, &string(text, WHOLE), WHOLE);
+        said.add(&kind, &string(text, WHOLE));
         return said;
     }
     let who = match role {
@@ -568,14 +563,13 @@ fn events(record: &[u8], full: bool) -> Said {
             || tag.is_empty()
             || !tag.bytes().all(|c| c.is_ascii_lowercase() || c == b'-')
         {
-            said.add(who, &text, WHOLE);
+            said.add(who, &text);
         }
     };
     let content = member(message, "content");
     if content.starts_with(b"\"") {
         speak(&mut said, string(content, WHOLE));
     }
-    let limit = if full { WHOLE } else { 4096 };
     for (_, block) in members(content) {
         match member(block, "type") {
             b"\"text\"" => speak(&mut said, string(member(block, "text"), WHOLE)),
@@ -583,27 +577,27 @@ fn events(record: &[u8], full: bool) -> Said {
                 let (name, input) = (string(member(block, "name"), 64), member(block, "input"));
                 let arg = |keys: &[&str]| {
                     keys.iter()
-                        .map(|k| string(member(input, k), limit))
+                        .map(|k| string(member(input, k), WHOLE))
                         .find(|a| !a.is_empty())
                 };
                 if WRITES.contains(&name.as_str())
                     && let Some(path) = arg(&["file_path", "notebook_path"])
                 {
-                    said.add("edit", &path, WHOLE);
-                } else if !runs_ago(&string(member(input, "command"), 4096)) {
+                    said.add("edit", &path);
+                } else if !runs_ago(&string(member(input, "command"), WHOLE)) {
                     let arg =
                         arg(&ARGS).unwrap_or_else(|| String::from_utf8_lossy(input).into_owned());
-                    said.add("tool", &format!("{name} {arg}"), CLIP);
+                    said.add("tool", &format!("{name} {arg}"));
                 }
             }
             b"\"tool_result\"" => {
                 let content = member(block, "content");
-                let mut text = string(content, limit);
+                let mut text = string(content, WHOLE);
                 for (_, part) in members(content) {
-                    text += &string(member(part, "text"), limit);
+                    text += &string(member(part, "text"), WHOLE);
                 }
                 if !text.starts_with(MARK) {
-                    said.add("out", &text, CLIP);
+                    said.add("out", &text);
                 }
             }
             _ => {}
@@ -1108,21 +1102,6 @@ fn read(sessions: &[Session], opts: &Options, at: &str) -> Result<String, String
     let want: usize = want
         .parse()
         .map_err(|_| format!("{want} is not a line number"))?;
-    // The extract clips tool traffic. The transcript between the offset before
-    // the line's and its own holds the line whole, as the nth of its record.
-    let (mut from, mut to, mut nth) = (0, 0, 0);
-    for line in lines(&extract.data).take_while(|l| l.n <= want) {
-        (from, to, nth) = if line.off == to {
-            (from, to, nth + 1)
-        } else {
-            (to, line.off, 0)
-        };
-    }
-    let mut whole = Vec::new();
-    if let Ok(mut raw) = File::open(&session.raw) {
-        raw.seek(SeekFrom::Start(from)).ok();
-        whole = scan(BufReader::new(raw.take(to - from)), from, true);
-    }
     let mut found = false;
     for line in lines(&extract.data)
         .skip_while(|l| l.n + 2 < want)
@@ -1133,16 +1112,13 @@ fn read(sessions: &[Session], opts: &Options, at: &str) -> Result<String, String
             continue;
         }
         found = true;
-        let text = lines(&whole).nth(nth).map_or(line.text, |l| l.text);
-        let (kind, when) = (
-            String::from_utf8_lossy(line.kind),
-            String::from_utf8_lossy(line.when),
-        );
         writeln!(
             out,
-            "  :{} {kind} {when}\n{}",
+            "  :{} {} {}\n{}",
             line.n,
-            String::from_utf8_lossy(text).replace('\x0b', "\n")
+            String::from_utf8_lossy(line.kind),
+            String::from_utf8_lossy(line.when),
+            String::from_utf8_lossy(line.text).replace('\x0b', "\n")
         )
         .ok();
     }
@@ -1165,7 +1141,17 @@ fn cut(text: &str, max: usize) -> String {
 }
 
 fn flat(text: &str, max: usize) -> String {
-    cut(&text.split_whitespace().collect::<Vec<_>>().join(" "), max)
+    let mut out = String::new();
+    for word in text.split_whitespace() {
+        if out.len() > max {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    cut(&out, max)
 }
 
 #[cfg(test)]
