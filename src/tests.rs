@@ -3,7 +3,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use super::*;
 
-const TRANSCRIPT: [&str; 8] = [
+const TRANSCRIPT: [&str; 9] = [
     r#"{"type":"user","timestamp":"T1","cwd":"/r","message":{"content":"fix the clock"}}"#,
     r#"{"type":"user","timestamp":"T1","isMeta":true,"message":{"content":"a caveat the harness wrote"}}"#,
     r#"{"type":"user","timestamp":"T1","message":{"content":"<command-name>/clear</command-name>"}}"#,
@@ -24,6 +24,7 @@ const TRANSCRIPT: [&str; 8] = [
     r#"{"type":"file-history-snapshot","snapshot":{}}"#,
     r#"{"time":"T4","cwd":"/r","kind":"note","text":"the clock is 100 MHz"}"#,
     r#"{"type":"mode","mode":"default"}"#,
+    r#"{"type":"system","subtype":"compact_boundary","timestamp":"T5","content":"Conversation compacted"}"#,
 ];
 
 fn transcript() -> Vec<u8> {
@@ -33,11 +34,12 @@ fn transcript() -> Vec<u8> {
 #[test]
 fn extract() {
     let end = |n: usize| TRANSCRIPT[..n].join("\n").len() + 1;
-    let (a, b, c, d) = (end(1), end(4), end(5), end(7));
+    let (a, b, c, d, e) = (end(1), end(4), end(5), end(7), end(9));
     let want = format!(
         "{a}\tT1\tat\t/r\n{a}\tT1\tuser\tfix the clock\n\
          {b}\tT2\tagent\tLooking.\x0bA \"quote\", café, 🙂.\n{b}\tT2\ttool\tBash ls {{a,b}}\n{b}\tT2\tedit\t/r/a.go\n\
-         {c}\tT3\tout\ta.go\n{d}\tT4\tnote\tthe clock is 100 MHz\n"
+         {c}\tT3\tout\ta.go\n{d}\tT4\tnote\tthe clock is 100 MHz\n\
+         {e}\tT5\tcompact\tcompacted: what came before left the context\n"
     );
     assert_eq!(String::from_utf8(scan(&transcript()[..], 0)).unwrap(), want);
 }

@@ -27,7 +27,8 @@ ago: what earlier sessions said, and how long ago.
 
 A word matches as written, in either letter case; quote a phrase to keep it
 together. A session is evidence about its day, not about today: each result
-says how old it is and how many commits have landed since.
+says how old it is and how many commits have landed since. This session is
+searched only where compaction has dropped it from the context.
 
 Every session is also a file under EXTRACTS, named by its id, for rg, sed
 and awk. A line there is offset, time, kind, then the rest is text, split by
@@ -522,7 +523,8 @@ impl Said {
 
 fn events(record: &[u8]) -> Said {
     let mut said = Said::default();
-    let (mut kind, mut text, mut role, mut message) = (String::new(), &b""[..], &b""[..], &b""[..]);
+    let (mut kind, mut text, mut role, mut subtype, mut message) =
+        (String::new(), &b""[..], &b""[..], &b""[..], &b""[..]);
     let (mut skip, mut side) = (false, false);
     for (key, v) in members(record) {
         match key {
@@ -531,6 +533,7 @@ fn events(record: &[u8]) -> Said {
             b"kind" => kind = string(v, 64).split_whitespace().collect(),
             b"text" => text = v,
             b"type" => role = v,
+            b"subtype" => subtype = v,
             b"message" => message = v,
             b"isMeta" | b"isCompactSummary" => skip |= v == b"true",
             b"isSidechain" => side = v == b"true",
@@ -545,6 +548,10 @@ fn events(record: &[u8]) -> Said {
         b"\"assistant\"" => "agent",
         b"\"user\"" if side => "task",
         b"\"user\"" => "user",
+        b"\"system\"" if subtype == b"\"compact_boundary\"" => {
+            said.add("compact", "compacted: what came before left the context");
+            return said;
+        }
         _ => return said,
     };
     if skip {
@@ -643,12 +650,7 @@ impl Session {
     }
 
     fn asking(&self, opts: &Options) -> bool {
-        !opts.asking.is_empty()
-            && self.raw.iter().any(|part| {
-                Path::new(part)
-                    .file_stem()
-                    .is_some_and(|p| p == &*opts.asking)
-            })
+        self.name == opts.asking
     }
 
     fn id<'a>(&'a self, sessions: &[Session]) -> &'a str {
@@ -827,12 +829,23 @@ fn search(sessions: &[Session], opts: &Options, words: &[String]) -> Result<Stri
         .collect();
     let found: Vec<Found> = each(sessions, |s| {
         let extract = s.load();
-        if s.asking(opts) || !extract.here(opts) {
+        let upto = if s.asking(opts) {
+            lines(&extract.data)
+                .filter(|l| l.kind == b"compact")
+                .last()
+                .map_or(0, |l| l.n)
+        } else {
+            usize::MAX
+        };
+        if upto == 0 || !extract.here(opts) {
             return None;
         }
         let (mut count, mut holds, mut hits, mut low) =
             (0, vec![0usize; terms.len()], Vec::new(), Vec::new());
-        for line in lines(&extract.data).filter(|l| l.kind != b"at") {
+        for line in lines(&extract.data)
+            .take_while(|l| l.n < upto)
+            .filter(|l| l.kind != b"at")
+        {
             count += 1;
             low.clear();
             low.extend(line.text.iter().map(u8::to_ascii_lowercase));
