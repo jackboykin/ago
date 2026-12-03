@@ -52,6 +52,7 @@ fn extend_agrees_with_one_scan() {
     fs::create_dir_all(&dir).unwrap();
     let mut s = Session {
         name: "s".into(),
+        host: "h".into(),
         raw: dir.join("s.jsonl"),
         ext: dir.join("s.txt"),
         end: UNIX_EPOCH,

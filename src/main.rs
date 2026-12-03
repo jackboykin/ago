@@ -54,11 +54,21 @@ struct Options {
     everywhere: bool,
     count: usize,
     asking: String,
-    here: Vec<String>,
+    host: String,
+    dir: String,
+    root: Option<String>,
+    repos: Vec<Repo>,
+}
+
+struct Repo {
+    host: String,
+    top: String,
+    root: String,
 }
 
 struct Session {
     name: String,
+    host: String,
     raw: PathBuf,
     ext: PathBuf,
     end: SystemTime,
@@ -69,7 +79,12 @@ fn main() -> ExitCode {
         everywhere: false,
         count: 5,
         asking: String::new(),
-        here: Vec::new(),
+        host: host(),
+        dir: env::current_dir()
+            .map(|d| d.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        root: None,
+        repos: Vec::new(),
     };
     let mut words = Vec::new();
     let mut args = env::args().skip(1);
@@ -92,18 +107,6 @@ fn main() -> ExitCode {
     opts.asking = env::var("AGO_SELF")
         .or_else(|_| env::var("CLAUDE_CODE_SESSION_ID"))
         .unwrap_or_default();
-    opts.here = git(Path::new("."), &["worktree", "list", "--porcelain"])
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|l| l.strip_prefix("worktree "))
-        .map(String::from)
-        .collect();
-    if opts.here.is_empty() {
-        opts.here = env::current_dir()
-            .iter()
-            .map(|d| d.to_string_lossy().into_owned())
-            .collect();
-    }
 
     let home = env::home_dir().unwrap_or_default();
     let dir = |var: &str, or: &str| env::var_os(var).map_or_else(|| home.join(or), PathBuf::from);
@@ -118,9 +121,10 @@ fn main() -> ExitCode {
 
     mirror(
         &dir("CLAUDE_CONFIG_DIR", ".claude").join("projects"),
-        &store.join(host()).join("claude"),
+        &store.join(&opts.host).join("claude"),
     );
-    let sessions = derive(&store, &cache);
+    let (sessions, grown) = derive(&store, &cache);
+    opts.root = observe(&store, &mut opts, &sessions, &grown);
 
     let out = match words.first() {
         None => tail(&sessions, &opts),
@@ -145,6 +149,7 @@ fn host() -> String {
         Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())
     });
     named
+        .and_then(|n| n.split('.').next().map(String::from))
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| "here".into())
 }
@@ -234,36 +239,144 @@ fn grow(src: &Path, dst: &Path, meta: &Metadata) -> io::Result<()> {
     out.set_modified(meta.modified()?)
 }
 
-fn derive(store: &Path, cache: &Path) -> Vec<Session> {
+fn derive(store: &Path, cache: &Path) -> (Vec<Session>, Vec<bool>) {
     let mut found = Vec::new();
     transcripts(store, &mut found);
     found.sort_by(|a, b| a.0.cmp(&b.0));
     let sessions: Vec<Session> = found
         .into_iter()
         .filter_map(|(raw, meta)| {
+            let within = raw.strip_prefix(store).ok()?;
             Some(Session {
                 name: raw.file_stem()?.to_string_lossy().into_owned(),
-                ext: cache
-                    .join(raw.strip_prefix(store).ok()?)
-                    .with_extension("txt"),
+                host: within.iter().next()?.to_string_lossy().into_owned(),
+                ext: cache.join(within).with_extension("txt"),
                 end: meta.modified().ok()?,
                 raw,
             })
         })
         .collect();
-    for (why, s) in each(&sessions, extend)
+    let grown = each(&sessions, extend);
+    for (why, s) in grown
         .iter()
         .zip(&sessions)
         .filter_map(|(r, s)| Some((r.as_ref().err()?, s)))
     {
         eprintln!("ago: {}: {why}", s.raw.display());
     }
-    sessions
+    let grown = grown
+        .iter()
+        .map(|r| *r.as_ref().unwrap_or(&false))
+        .collect();
+    (sessions, grown)
 }
 
-fn extend(s: &Session) -> io::Result<()> {
+// A transcript names a directory, which means nothing on another machine. So
+// beside its transcripts each machine keeps `top \t root` for the working
+// trees its sessions ran in: where the tree is, and the first commit of its
+// history, which every clone of it shares.
+fn observe(
+    store: &Path,
+    opts: &mut Options,
+    sessions: &[Session],
+    grown: &[bool],
+) -> Option<String> {
+    for entry in fs::read_dir(store).into_iter().flatten().flatten() {
+        let host = entry.file_name().to_string_lossy().into_owned();
+        let known = fs::read_to_string(entry.path().join("repos")).unwrap_or_default();
+        opts.repos.extend(known.lines().filter_map(|line| {
+            let (top, root) = line.split_once('\t')?;
+            Some(Repo {
+                host: host.clone(),
+                top: top.into(),
+                root: root.into(),
+            })
+        }));
+    }
+    let mine = store.join(&opts.host).join("repos");
+    let first = !mine.exists();
+    let mut dirs = vec![opts.dir.clone()];
+    for (s, _) in sessions
+        .iter()
+        .zip(grown)
+        .filter(|(s, grown)| s.host == opts.host && (first || **grown))
+    {
+        let cwd = s.load().cwd;
+        if !cwd.is_empty() && !dirs.contains(&cwd) {
+            dirs.push(cwd);
+        }
+    }
+    let seen = each(&dirs, |dir| probe(dir, opts.repo(&opts.host, dir)));
+    let mut new = String::new();
+    for (dir, (top, root)) in dirs
+        .iter()
+        .zip(&seen)
+        .filter_map(|(d, s)| Some((d, s.as_ref()?)))
+    {
+        if opts
+            .repo(&opts.host, dir)
+            .is_none_or(|r| r.top != *top || r.root != *root)
+        {
+            writeln!(new, "{top}\t{root}").ok();
+            opts.repos.push(Repo {
+                host: opts.host.clone(),
+                top: top.clone(),
+                root: root.clone(),
+            });
+        }
+    }
+    if first || !new.is_empty() {
+        let wrote = fs::create_dir_all(mine.parent().unwrap_or(&mine))
+            .and_then(|()| File::options().append(true).create(true).open(&mine))
+            .and_then(|mut out| out.write_all(new.as_bytes()));
+        if let Err(why) = wrote {
+            eprintln!("ago: {}: {why}", mine.display());
+        }
+    }
+    seen.into_iter().next().flatten().map(|(_, root)| root)
+}
+
+fn probe(dir: &str, known: Option<&Repo>) -> Option<(String, String)> {
+    let at = Path::new(dir);
+    let top = |prefix: &str| {
+        let prefix = prefix.lines().next().unwrap_or("").trim_end_matches('/');
+        Some(dir.strip_suffix(prefix)?.trim_end_matches('/').to_owned())
+    };
+    if let Some(repo) = known
+        && let Some(prefix) = git(
+            at,
+            &[
+                "rev-parse",
+                "--show-prefix",
+                &format!("{}^{{commit}}", repo.root),
+            ],
+        )
+        && top(&prefix).as_ref() == Some(&repo.top)
+    {
+        return Some((repo.top.clone(), repo.root.clone()));
+    }
+    let prefix = git(at, &["rev-parse", "--show-prefix"])?;
+    let roots = git(at, &["rev-list", "--max-parents=0", "HEAD"])?;
+    Some((top(&prefix)?, roots.lines().min()?.to_owned()))
+}
+
+fn under(dir: &str, top: &str) -> bool {
+    dir.strip_prefix(top)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '\\']))
+}
+
+impl Options {
+    fn repo(&self, host: &str, dir: &str) -> Option<&Repo> {
+        self.repos
+            .iter()
+            .filter(|r| r.host == host && under(dir, &r.top))
+            .max_by_key(|r| r.top.len())
+    }
+}
+
+fn extend(s: &Session) -> io::Result<bool> {
     if fs::metadata(&s.ext).and_then(|m| m.modified()).ok() == Some(s.end) {
-        return Ok(());
+        return Ok(false);
     }
     // A write cut short can leave the last record with only some of its lines,
     // so reading resumes one record back and writes the last one again.
@@ -287,7 +400,8 @@ fn extend(s: &Session) -> io::Result<()> {
     out.set_permissions(mode)?;
     out.seek(SeekFrom::Start(keep as u64))?;
     out.write_all(&more)?;
-    out.set_modified(s.end)
+    out.set_modified(s.end)?;
+    Ok(true)
 }
 
 // A line of an extract is
@@ -526,17 +640,17 @@ impl Extract<'_> {
     }
 
     fn within(&self, opts: &Options) -> bool {
-        let under = |root: &String| {
-            self.cwd
-                .strip_prefix(root.as_str())
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '\\']))
-        };
-        opts.here.iter().any(under)
+        let host = &self.session.host;
+        match &opts.root {
+            Some(root) => opts.repo(host, &self.cwd).is_some_and(|r| r.root == *root),
+            None => *host == opts.host && under(&self.cwd, &opts.dir),
+        }
     }
 
     fn head(&self, sessions: &[Session], opts: &Options) -> String {
         let home = env::home_dir().unwrap_or_default();
         let dir = match Path::new(&self.cwd).strip_prefix(&home) {
+            _ if self.session.host != opts.host => format!("{}:{}", self.session.host, self.cwd),
             Ok(rest) if !home.as_os_str().is_empty() => format!("~/{}", rest.display()),
             _ => self.cwd.clone(),
         };
@@ -554,20 +668,13 @@ impl Extract<'_> {
             _ => format!("{}d ago", secs / 86_400),
         };
         let end = end.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        let gone = opts.here.first().filter(|_| self.within(opts));
-        let Some((dir, top)) = [Some(&self.cwd), gone]
-            .into_iter()
-            .flatten()
-            .filter(|dir| !dir.is_empty())
-            .find_map(|dir| Some((dir, git(Path::new(dir), &["rev-parse", "--show-toplevel"])?)))
-        else {
+        let Some(repo) = opts.repo(&self.session.host, &self.cwd) else {
             return age;
         };
-        let top = top.trim();
         let mine: HashSet<&str> = self
             .edits
             .iter()
-            .filter_map(|e| e.strip_prefix(top)?.strip_prefix(['/', '\\']))
+            .filter_map(|e| e.strip_prefix(repo.top.as_str())?.strip_prefix(['/', '\\']))
             .collect();
         // A rebase gives a commit a new commit date and keeps its author date,
         // so --since only narrows the walk and the count goes by author date.
@@ -583,7 +690,21 @@ impl Extract<'_> {
         if !mine.is_empty() {
             log.push("--name-only");
         }
-        let Some(log) = git(Path::new(dir), &log) else {
+        // The session's own tree if this machine has it, else a tree here of
+        // the same repository.
+        let own = (self.session.host == opts.host).then_some(self.cwd.as_str());
+        let here = (opts.root.as_ref() == Some(&repo.root)).then_some(opts.dir.as_str());
+        let other = opts
+            .repos
+            .iter()
+            .filter(|r| r.host == opts.host && r.root == repo.root)
+            .map(|r| r.top.as_str());
+        let Some(log) = own
+            .into_iter()
+            .chain(here)
+            .chain(other)
+            .find_map(|dir| git(Path::new(dir), &log))
+        else {
             return age;
         };
         let (mut all, mut touched) = (0, 0);
