@@ -456,7 +456,6 @@ fn extend(s: &Session) -> io::Result<bool> {
 struct Line<'a> {
     n: usize,
     start: usize,
-    lo: usize,
     off: u64,
     when: &'a [u8],
     kind: &'a [u8],
@@ -478,7 +477,6 @@ fn lines(data: &[u8]) -> impl Iterator<Item = Line<'_>> {
             Some(Line {
                 n,
                 start,
-                lo: end - text.len(),
                 off,
                 when,
                 kind,
@@ -799,9 +797,7 @@ fn rank(kind: &str) -> usize {
 struct Hit {
     n: usize,
     mask: u64,
-    kind: String,
-    lo: usize,
-    hi: usize,
+    rank: usize,
 }
 
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -817,8 +813,7 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 struct Found<'a> {
-    extract: Extract<'a>,
-    low: Vec<u8>,
+    session: &'a Session,
     lines: usize,
     holds: Vec<usize>,
     hits: Vec<Hit>,
@@ -835,14 +830,15 @@ fn search(sessions: &[Session], opts: &Options, words: &[String]) -> Result<Stri
         if s.asking(opts) || !extract.here(opts) {
             return None;
         }
-        let low = extract.data.to_ascii_lowercase();
-        let (mut count, mut holds, mut hits) = (0, vec![0usize; terms.len()], Vec::new());
+        let (mut count, mut holds, mut hits, mut low) =
+            (0, vec![0usize; terms.len()], Vec::new(), Vec::new());
         for line in lines(&extract.data).filter(|l| l.kind != b"at") {
             count += 1;
-            let (lo, hi) = (line.lo, line.lo + line.text.len());
+            low.clear();
+            low.extend(line.text.iter().map(u8::to_ascii_lowercase));
             let mut mask = 0u64;
             for (i, term) in terms.iter().enumerate() {
-                if find(&low[lo..hi], term).is_some() {
+                if find(&low, term).is_some() {
                     mask |= 1 << i;
                     holds[i] += 1;
                 }
@@ -851,15 +847,12 @@ fn search(sessions: &[Session], opts: &Options, words: &[String]) -> Result<Stri
                 hits.push(Hit {
                     n: line.n,
                     mask,
-                    kind: String::from_utf8_lossy(line.kind).into_owned(),
-                    lo,
-                    hi,
+                    rank: rank(&String::from_utf8_lossy(line.kind)),
                 });
             }
         }
         Some(Found {
-            extract,
-            low,
+            session: s,
             lines: count,
             holds,
             hits,
@@ -889,7 +882,7 @@ fn search(sessions: &[Session], opts: &Options, words: &[String]) -> Result<Stri
         .map(|f| {
             (
                 weight(f.hits.iter().fold(0, |m, h| m | h.mask)),
-                f.hits.iter().any(|h| rank(&h.kind) < 3),
+                f.hits.iter().any(|h| h.rank < 3),
                 f,
             )
         })
@@ -900,36 +893,29 @@ fn search(sessions: &[Session], opts: &Options, words: &[String]) -> Result<Stri
     got.sort_by(|a, b| {
         b.0.total_cmp(&a.0)
             .then(b.1.cmp(&a.1))
-            .then(b.2.extract.session.end.cmp(&a.2.extract.session.end))
+            .then(b.2.session.end.cmp(&a.2.session.end))
     });
     let shown = &got[..opts.count.min(got.len())];
-    let heads = each(shown, |(_, _, f)| f.extract.head(sessions, opts));
 
-    let mut out = format!(
-        "{MARK} {} of {} sessions that say {}\n",
-        shown.len(),
-        got.len(),
-        words.join(", ")
-    );
-    for ((_, _, f), head) in shown.iter().zip(heads) {
+    let blocks = each(shown, |(_, _, f)| {
         let mut best: Vec<&Hit> = f.hits.iter().collect();
         best.sort_by(|a, b| {
             weight(b.mask)
                 .total_cmp(&weight(a.mask))
-                .then(rank(&a.kind).cmp(&rank(&b.kind)))
+                .then(a.rank.cmp(&b.rank))
                 .then(a.n.cmp(&b.n))
         });
         best.truncate(3);
-        best.sort_by_key(|h| h.n);
-        writeln!(out, "{head}").ok();
-        for hit in best {
-            let line = &f.low[hit.lo..hit.hi];
+        let extract = f.session.load();
+        let mut out = format!("{}\n", extract.head(sessions, opts));
+        for line in lines(&extract.data).filter(|l| best.iter().any(|h| h.n == l.n)) {
+            let text = String::from_utf8_lossy(line.text);
+            let low = text.to_ascii_lowercase();
             let at = terms
                 .iter()
-                .filter_map(|t| find(line, t))
+                .filter_map(|t| find(low.as_bytes(), t))
                 .min()
                 .unwrap_or(0);
-            let text = String::from_utf8_lossy(&f.extract.data[hit.lo..hit.hi]);
             let from = (at.saturating_sub(80)..=text.len())
                 .find(|&from| text.is_char_boundary(from))
                 .unwrap_or(0);
@@ -937,13 +923,22 @@ fn search(sessions: &[Session], opts: &Options, words: &[String]) -> Result<Stri
             writeln!(
                 out,
                 "  :{} {}  {lead}{}",
-                hit.n,
-                hit.kind,
+                line.n,
+                String::from_utf8_lossy(line.kind),
                 flat(&text[from..], 240)
             )
             .ok();
         }
-    }
+        out
+    });
+
+    let mut out = format!(
+        "{MARK} {} of {} sessions that say {}\n",
+        shown.len(),
+        got.len(),
+        words.join(", ")
+    );
+    out.extend(blocks);
     Ok(out)
 }
 
