@@ -36,6 +36,23 @@ const MARK: &str = "ago ·";
 const CLIP: usize = 300;
 const WHOLE: usize = usize::MAX;
 
+// The cache is named after this source, so a change to it starts a fresh one.
+const STAMP: u64 = {
+    let src = [
+        include_bytes!("main.rs").as_slice(),
+        include_bytes!("json.rs"),
+    ];
+    let (mut hash, mut i, mut j) = (0xcbf2_9ce4_8422_2325_u64, 0, 0);
+    while i < src.len() {
+        while j < src[i].len() {
+            hash = (hash ^ src[i][j] as u64).wrapping_mul(0x100_0000_01b3);
+            j += 1;
+        }
+        (i, j) = (i + 1, 0);
+    }
+    hash
+};
+
 const WRITES: [&str; 4] = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
 const ARGS: [&str; 12] = [
     "command",
@@ -119,10 +136,10 @@ fn main() -> ExitCode {
         || dir("XDG_DATA_HOME", ".local/share").join("ago"),
         PathBuf::from,
     );
-    let cache = env::var_os("AGO_CACHE").map_or_else(
-        || dir("XDG_CACHE_HOME", ".cache").join("ago/v1"),
+    let cache = cache(&env::var_os("AGO_CACHE").map_or_else(
+        || dir("XDG_CACHE_HOME", ".cache").join("ago"),
         PathBuf::from,
-    );
+    ));
 
     let claude = dir("CLAUDE_CONFIG_DIR", ".claude").join("projects");
     let mine = store.join(&opts.host).join("claude");
@@ -148,6 +165,20 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn cache(base: &Path) -> PathBuf {
+    let mine = format!("v{STAMP:016x}");
+    for entry in fs::read_dir(base).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let old = name.to_str().and_then(|n| n.strip_prefix('v'));
+        if name != *mine
+            && old.is_some_and(|h| !h.is_empty() && h.bytes().all(|c| c.is_ascii_hexdigit()))
+        {
+            fs::remove_dir_all(entry.path()).ok();
+        }
+    }
+    base.join(mine)
 }
 
 fn host() -> String {
