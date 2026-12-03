@@ -1,0 +1,7 @@
+{
+  "name": "ago",
+  "description": "Starts every session knowing what the last few did",
+  "author": { "name": "Jack Boykin", "url": "https://github.com/jackboykin" },
+  "homepage": "https://github.com/jackboykin/ago",
+  "license": "MIT"
+}

@@ -1,0 +1,11 @@
+{
+  "name": "ago",
+  "owner": { "name": "Jack Boykin", "url": "https://github.com/jackboykin" },
+  "plugins": [
+    {
+      "name": "ago",
+      "source": "./plugin",
+      "description": "Starts every session knowing what the last few did"
+    }
+  ]
+}
