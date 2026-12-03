@@ -4,7 +4,7 @@ Memory for coding agents that the agent does not write. ago keeps every Claude C
 
 ```sh
 ago                    # the last sessions in this repository
-ago underflow navi48   # search every session
+ago underflow navi48   # search its sessions; -a every repository
 ago @9a47dad0          # outline one
 ago @9a47dad0:412      # read one line whole
 ago -r @9a47dad0       # go on with it in claude, from any machine

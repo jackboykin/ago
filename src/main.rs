@@ -17,23 +17,29 @@ const USAGE: &str = "\
 ago: what earlier sessions said, and how long ago.
 
     ago                 the last sessions in this repository
-    ago <words>         search every session of this repository
-    ago @<id>           outline a session: what was asked, and its last reply
-    ago @<id>:<line>    one line whole, tool output included, with its neighbors
-    ago -r @<id>        go on with a session in claude: one from another
-                        machine, or one claude has deleted, starts a fork here
+    ago <words>         search this repository's sessions
+    ago @<id>           outline one: what was asked, and its last reply
+    ago @<id>:<line>    one line whole, with its neighbors
+    ago -r @<id>        go on with a session in claude, for people not agents
       -a                every repository
       -n <count>        sessions to show (default 5)
 
-A word matches as written, in either letter case; quote a phrase to keep it
-together. A session is evidence about its day, not about today: each result
-says how old it is and how many commits have landed since. This session is
-searched only where compaction has dropped it from the context.
+Search matches each argument anywhere in a line, in any letter case, so
+ago 'hash mismatch' is one phrase and ago hash mismatch is two words. A
+session needs one match; more matches, and rarer ones, rank higher.
 
-Every session is also a file under EXTRACTS, named by its id, for rg, sed
-and awk. A line there is offset, time, kind, then the rest is text, split by
-tabs, a newline in the text kept as a vertical tab; rg -n numbers lines as
-ago does. A line holds a whole tool output, so cap what prints: rg -M 300.
+A session is evidence about its day, not about today: each result says how
+old it is and how many commits have landed since.
+
+Every session is also a file of tab-separated lines
+
+    offset  time  kind  text
+
+with kind one of cwd, user, agent, task, tool, out, edit or compact. The
+files all sit below one directory. rg -n gives ago's line numbers, and -M
+caps whole tool outputs:
+
+    rg -n -M 300 <pattern> EXTRACTS
 ";
 
 // Every output opens with this, and tool output that opens with it stays out
@@ -497,7 +503,7 @@ fn scan(mut raw: impl BufRead, start: u64) -> Vec<u8> {
         let said = events(&record);
         for (kind, text) in &said.events {
             if start == 0 && out.is_empty() && !said.cwd.is_empty() {
-                writeln!(out, "{off}\t{}\tat\t{}", said.when, said.cwd).ok();
+                writeln!(out, "{off}\t{}\tcwd\t{}", said.when, said.cwd).ok();
             }
             writeln!(out, "{off}\t{}\t{kind}\t{text}", said.when).ok();
         }
@@ -636,7 +642,7 @@ impl Session {
         for line in lines(&data) {
             let text = || String::from_utf8_lossy(line.text).into_owned();
             match line.kind {
-                b"at" => cwd = text(),
+                b"cwd" => cwd = text(),
                 b"edit" if !edits.contains(&text()) => edits.push(text()),
                 _ => {}
             }
@@ -844,7 +850,7 @@ fn search(sessions: &[Session], opts: &Options, words: &[String]) -> Result<Stri
             (0, vec![0usize; terms.len()], Vec::new(), Vec::new());
         for line in lines(&extract.data)
             .take_while(|l| l.n < upto)
-            .filter(|l| l.kind != b"at")
+            .filter(|l| l.kind != b"cwd")
         {
             count += 1;
             low.clear();
@@ -990,7 +996,7 @@ fn tail(sessions: &[Session], opts: &Options) -> Result<String, String> {
     let heads = each(&shown, |(extract, ..)| extract.head(sessions, opts));
     let mut out = format!(
         "{MARK} the last sessions here, newest first: the first and last thing asked (>) and the last reply (<). \
-         `ago <words>` searches every session, `ago @id` outlines one, `ago @id:N` reads line N whole.\n"
+         `ago <words>` searches every session here (-a: everywhere), `ago @id` outlines one, `ago @id:N` reads line N whole, `ago -h` tells the rest.\n"
     );
     for ((_, asked, last, said), head) in shown.iter().zip(heads) {
         writeln!(out, "{head}\n  > {asked}").ok();

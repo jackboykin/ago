@@ -36,7 +36,7 @@ fn extract() {
     let end = |n: usize| TRANSCRIPT[..n].join("\n").len() + 1;
     let (a, b, c, d, e) = (end(1), end(4), end(5), end(7), end(9));
     let want = format!(
-        "{a}\tT1\tat\t/r\n{a}\tT1\tuser\tfix the clock\n\
+        "{a}\tT1\tcwd\t/r\n{a}\tT1\tuser\tfix the clock\n\
          {b}\tT2\tagent\tLooking.\x0bA \"quote\", café, 🙂.\n{b}\tT2\ttool\tBash ls {{a,b}}\n{b}\tT2\tedit\t/r/a.go\n\
          {c}\tT3\tout\ta.go\n{d}\tT4\tnote\tthe clock is 100 MHz\n\
          {e}\tT5\tcompact\tcompacted: what came before left the context\n"
