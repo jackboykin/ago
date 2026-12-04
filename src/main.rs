@@ -21,6 +21,7 @@ ago: what earlier sessions said, and how long ago.
     ago @<id>           outline one: what was asked, and its last reply
     ago @<id>:<line>    one line whole, with its neighbors
     ago -r @<id>        go on with a session in claude, for people not agents
+    ago -k              only keep this machine's sessions, as each turn ends
       -a                every repository
       -n <count>        sessions to show (default 5)
 
@@ -83,6 +84,7 @@ const ARGS: [&str; 12] = [
 struct Options {
     everywhere: bool,
     resume: bool,
+    keep: bool,
     count: usize,
     asking: String,
     host: String,
@@ -109,6 +111,7 @@ fn main() -> ExitCode {
     let mut opts = Options {
         everywhere: false,
         resume: false,
+        keep: false,
         count: 5,
         asking: String::new(),
         host: host(),
@@ -135,6 +138,7 @@ fn main() -> ExitCode {
         match arg.as_str() {
             "-a" => opts.everywhere = true,
             "-r" => opts.resume = true,
+            "-k" => opts.keep = true,
             "-n" => {
                 opts.count = args
                     .next()
@@ -155,6 +159,9 @@ fn main() -> ExitCode {
     let claude = dir("CLAUDE_CONFIG_DIR", ".claude").join("projects");
     let mine = store.join(&opts.host).join("claude");
     mirror(&claude, &mine);
+    if opts.keep {
+        return ExitCode::SUCCESS;
+    }
     let (sessions, grown) = derive(&store, &cache);
     opts.root = observe(&store, &mut opts, &sessions, &grown);
 
