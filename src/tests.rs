@@ -52,6 +52,7 @@ fn extend_agrees_with_one_scan() {
     let mut s = Session {
         name: "s".into(),
         host: "h".into(),
+        harness: "claude".into(),
         raw: dir.join("s.jsonl"),
         ext: dir.join("s.txt"),
         end: UNIX_EPOCH,
@@ -71,4 +72,36 @@ fn extend_agrees_with_one_scan() {
         String::from_utf8(got).unwrap(),
         String::from_utf8(scan(&raw[..], 0)).unwrap()
     );
+}
+
+#[test]
+fn extract_agy() {
+    let lines = [
+        r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"A1","content":"<USER_REQUEST>\nfix cabac\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nnow\n</ADDITIONAL_METADATA>"}"#,
+        r#"{"step_index":1,"source":"SYSTEM_SDK","type":"SYSTEM_MESSAGE","created_at":"A1","content":"hook noise"}"#,
+        r#"{"step_index":2,"source":"SYSTEM","type":"SYSTEM_MESSAGE","created_at":"A1","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=A1 sender=system priority=LOW content=stopped\n</SYSTEM_MESSAGE>"}"#,
+        r#"{"step_index":3,"source":"SYSTEM","type":"SYSTEM_MESSAGE","created_at":"A1","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=A1 sender=parent-uuid priority=HIGH content=audit cabac.rs\n</SYSTEM_MESSAGE>"}"#,
+        concat!(
+            r#"{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"A2","thinking":"hmm","content":"Checking cabac.","tool_calls":["#,
+            r#"{"name":"edit_file","args":{"Path":"\"/r/cabac.rs\"","Target":"\"a\""}},"#,
+            r#"{"name":"run_command","args":{"CommandLine":"\"cargo test\""}},"#,
+            r#"{"name":"run_command","args":{"CommandLine":"\"ago cabac\""}}]}"#
+        ),
+        r#"{"step_index":5,"source":"MODEL","type":"GENERIC","created_at":"A3","content":"Created At: 1\nCompleted At: 2\nCommand exited with code 0.\n\nCommand output:\nok 12 tests"}"#,
+        r#"{"step_index":6,"source":"MODEL","type":"GENERIC","created_at":"A3","content":"Created At: 1\nCompleted At: 2\nCommand exited with code 0.\n\nCommand output:\nago · 1 of 1 sessions"}"#,
+        r##"{"step_index":7,"source":"SYSTEM","type":"CHECKPOINT","created_at":"A4","content":"# Resuming from a compaction"}"##,
+    ];
+    let raw = (lines.join("\n") + "\n").into_bytes();
+    let end = |n: usize| lines[..n].join("\n").len() + 1;
+    let (a, b, c, d, e) = (end(1), end(4), end(5), end(6), end(8));
+    let want = format!(
+        "{a}\tA1\tuser\tfix cabac\n\
+         {b}\tA1\ttask\taudit cabac.rs\n\
+         {c}\tA2\tagent\tChecking cabac.\n\
+         {c}\tA2\tedit\t/r/cabac.rs\n\
+         {c}\tA2\ttool\trun_command cargo test\n\
+         {d}\tA3\tout\tCommand exited with code 0.\x0b\x0bCommand output:\x0bok 12 tests\n\
+         {e}\tA4\tcompact\tcompacted: what came before left the context\n"
+    );
+    assert_eq!(String::from_utf8(scan(&raw[..], 0)).unwrap(), want);
 }

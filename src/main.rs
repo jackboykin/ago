@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::{self, File, Metadata};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -10,8 +10,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{env, thread};
 
 mod json;
+mod proto;
 
-use json::{member, members, string};
+use json::{is_string, member, members, quote, string};
 
 const USAGE: &str = "\
 ago: what earlier sessions said, and how long ago.
@@ -20,10 +21,11 @@ ago: what earlier sessions said, and how long ago.
     ago <words>         search this repository's sessions
     ago @<id>           outline one: what was asked, and its last reply
     ago @<id>:<line>    one line whole, with its neighbors
-    ago -r @<id>        go on with a session in claude, for people not agents
+    ago -r @<id>        go on with a session in its harness, for people not agents
     ago -k              only keep this machine's sessions, as each turn ends
       -a                every repository
       -n <count>        sessions to show (default 5)
+      --hook agy        SessionStart hook wrapper for agy (reads stdin JSON)
 
 Search matches each argument anywhere in a line, in any letter case, so
 ago 'hash mismatch' is one phrase and ago hash mismatch is two words. A
@@ -53,6 +55,7 @@ const STAMP: u64 = {
     let src = [
         include_bytes!("main.rs").as_slice(),
         include_bytes!("json.rs"),
+        include_bytes!("proto.rs"),
     ];
     let (mut hash, mut i, mut j) = (0xcbf2_9ce4_8422_2325_u64, 0, 0);
     while i < src.len() {
@@ -65,19 +68,40 @@ const STAMP: u64 = {
     hash
 };
 
-const WRITES: [&str; 4] = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
-const ARGS: [&str; 12] = [
+const WRITES: [&str; 9] = [
+    "Edit",
+    "Write",
+    "MultiEdit",
+    "NotebookEdit",
+    "edit_file",
+    "write_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+    "write_to_file",
+];
+const WRITE_PATHS: [&str; 4] = ["file_path", "notebook_path", "Path", "TargetFile"];
+const ARGS: [&str; 22] = [
     "command",
+    "CommandLine",
     "code",
     "file_path",
     "notebook_path",
     "path",
+    "Path",
+    "TargetFile",
+    "DirectoryPath",
+    "SearchPath",
     "pattern",
     "query",
+    "Query",
     "url",
+    "Url",
     "prompt",
+    "Prompt",
     "message",
+    "Message",
     "description",
+    "Description",
     "skill",
 ];
 
@@ -91,6 +115,7 @@ struct Options {
     dir: String,
     root: Option<String>,
     repos: Vec<Repo>,
+    cwds: HashMap<(String, String), String>,
 }
 
 struct Repo {
@@ -102,6 +127,7 @@ struct Repo {
 struct Session {
     name: String,
     host: String,
+    harness: String,
     raw: PathBuf,
     ext: PathBuf,
     end: SystemTime,
@@ -120,6 +146,7 @@ fn main() -> ExitCode {
             .unwrap_or_default(),
         root: None,
         repos: Vec::new(),
+        cwds: HashMap::new(),
     };
     let home = env::home_dir().unwrap_or_default();
     let dir = |var: &str, or: &str| env::var_os(var).map_or_else(|| home.join(or), PathBuf::from);
@@ -133,6 +160,7 @@ fn main() -> ExitCode {
     ));
 
     let mut words = Vec::new();
+    let mut hook = None;
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -145,6 +173,7 @@ fn main() -> ExitCode {
                     .and_then(|n| n.parse().ok())
                     .unwrap_or(opts.count)
             }
+            "--hook" => hook = args.next(),
             "-h" | "--help" => {
                 print!("{}", USAGE.replace("EXTRACTS", &cache.to_string_lossy()));
                 return ExitCode::SUCCESS;
@@ -154,20 +183,71 @@ fn main() -> ExitCode {
     }
     opts.asking = env::var("AGO_SELF")
         .or_else(|_| env::var("CLAUDE_CODE_SESSION_ID"))
+        .or_else(|_| env::var("ANTIGRAVITY_CONVERSATION_ID"))
         .unwrap_or_default();
+
+    let mut extra_cwds = Vec::new();
+    let agy_hook = match hook.as_deref() {
+        None => false,
+        Some("agy") => {
+            let mut input = String::new();
+            io::stdin().read_to_string(&mut input).ok();
+            let b = input.as_bytes();
+            let cid = string(member(b, "conversationId"), 128);
+            let cwd = Some(string(member(b, "cwd"), WHOLE))
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    members(member(b, "workspacePaths"))
+                        .map(|(_, v)| string(v, WHOLE))
+                        .find(|p| !p.is_empty())
+                })
+                .unwrap_or_default();
+            if !cwd.is_empty() {
+                opts.dir.clone_from(&cwd);
+            }
+            if !cid.is_empty() {
+                opts.asking.clone_from(&cid);
+                if !cwd.is_empty() {
+                    extra_cwds.push((cid, cwd));
+                }
+            }
+            true
+        }
+        Some(name) => {
+            eprintln!("ago: unknown hook target {name}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     let claude = dir("CLAUDE_CONFIG_DIR", ".claude").join("projects");
     let mine = store.join(&opts.host).join("claude");
     mirror(&claude, &mine);
+    let agy_roots = agy_dirs(&home);
+    extra_cwds.extend(mirror_agy(&agy_roots, &store.join(&opts.host).join("agy")));
+    let new_cwds = observe_cwds(&store, &mut opts, &extra_cwds);
     if opts.keep {
         return ExitCode::SUCCESS;
     }
     let (sessions, grown) = derive(&store, &cache);
-    opts.root = observe(&store, &mut opts, &sessions, &grown);
+    opts.root = observe(&store, &mut opts, &sessions, &grown, &new_cwds);
+
+    if agy_hook {
+        let out = tail(&sessions, &opts).unwrap_or_default();
+        let body = if out.trim().is_empty() {
+            "{}\n".into()
+        } else {
+            format!(
+                "{{\"injectSteps\":[{{\"systemMessage\":{{\"systemMessage\":{}}}}}]}}\n",
+                quote(&out)
+            )
+        };
+        io::stdout().write_all(body.as_bytes()).ok();
+        return ExitCode::SUCCESS;
+    }
 
     let at = words.first().and_then(|w| w.strip_prefix('@'));
     let out = match at {
-        Some(at) if opts.resume => resume(&sessions, &opts, at, &mine, &claude),
+        Some(at) if opts.resume => resume(&sessions, &opts, at, &mine, &claude, &agy_roots),
         _ if opts.resume => Err("which session? ago -r @<id>".into()),
         Some(at) => read(&sessions, &opts, at),
         None if words.is_empty() => tail(&sessions, &opts),
@@ -269,6 +349,93 @@ fn mirror(src: &Path, dst: &Path) {
     }
 }
 
+fn agy_dirs(home: &Path) -> Vec<PathBuf> {
+    if let Some(dir) = env::var_os("ANTIGRAVITY_APP_DATA_DIR") {
+        let p = PathBuf::from(dir);
+        return p.is_dir().then_some(p).into_iter().collect();
+    }
+    ["antigravity-cli", "antigravity", "antigravity-ide"]
+        .into_iter()
+        .map(|n| home.join(".gemini").join(n))
+        .filter(|p| p.is_dir())
+        .collect()
+}
+
+fn mirror_agy(roots: &[PathBuf], dst: &Path) -> Vec<(String, String)> {
+    let (mut cwds, mut found) = (Vec::new(), Vec::new());
+    for root in roots {
+        if let Ok(bytes) = fs::read(root.join("jetbox_summaries_proto.pb")) {
+            cwds.extend(proto::agy_workspaces(&bytes));
+        }
+        for entry in fs::read_dir(root.join("brain")).into_iter().flatten().flatten() {
+            if !entry.file_type().is_ok_and(|k| k.is_dir()) {
+                continue;
+            }
+            let Some(id) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let logs = entry.path().join(".system_generated").join("logs");
+            let Some(src) = [logs.join("transcript_full.jsonl"), logs.join("transcript.jsonl")]
+                .into_iter()
+                .find(|p| p.is_file())
+            else {
+                continue;
+            };
+            if let Ok(meta) = fs::metadata(&src) {
+                found.push((src, dst.join(format!("{id}.jsonl")), meta));
+            }
+        }
+    }
+    let grown = each(&found, |(src, dst, meta)| grow(src, dst, meta));
+    for (why, (src, _, _)) in grown
+        .iter()
+        .zip(&found)
+        .filter_map(|(r, f)| Some((r.as_ref().err()?, f)))
+    {
+        eprintln!("ago: {}: {why}", src.display());
+    }
+    cwds
+}
+
+fn observe_cwds(
+    store: &Path,
+    opts: &mut Options,
+    discovered: &[(String, String)],
+) -> Vec<String> {
+    for entry in fs::read_dir(store).into_iter().flatten().flatten() {
+        let host = entry.file_name().to_string_lossy().into_owned();
+        for line in fs::read_to_string(entry.path().join("cwds"))
+            .unwrap_or_default()
+            .lines()
+        {
+            if let Some((id, cwd)) = line.split_once('\t') {
+                opts.cwds.insert((host.clone(), id.into()), cwd.into());
+            }
+        }
+    }
+    let (mut new_lines, mut new_dirs) = (String::new(), Vec::new());
+    for (id, cwd) in discovered.iter().filter(|(i, c)| !i.is_empty() && !c.is_empty()) {
+        let key = (opts.host.clone(), id.clone());
+        if opts.cwds.get(&key).map(String::as_str) != Some(cwd.as_str()) {
+            writeln!(new_lines, "{id}\t{cwd}").ok();
+            opts.cwds.insert(key, cwd.clone());
+            if !new_dirs.contains(cwd) {
+                new_dirs.push(cwd.clone());
+            }
+        }
+    }
+    if !new_lines.is_empty() {
+        let mine = store.join(&opts.host).join("cwds");
+        if let Err(why) = fs::create_dir_all(mine.parent().unwrap_or(&mine))
+            .and_then(|()| File::options().append(true).create(true).open(&mine))
+            .and_then(|mut out| out.write_all(new_lines.as_bytes()))
+        {
+            eprintln!("ago: {}: {why}", mine.display());
+        }
+    }
+    new_dirs
+}
+
 // Transcripts only grow, so two runs at once copy the same bytes to the same
 // offset. Nothing is locked.
 fn grow(src: &Path, dst: &Path, meta: &Metadata) -> io::Result<()> {
@@ -303,9 +470,18 @@ fn derive(store: &Path, cache: &Path) -> (Vec<Session>, Vec<bool>) {
         .into_iter()
         .filter_map(|(raw, meta)| {
             let within = raw.strip_prefix(store).ok()?;
+            let mut comps = within.iter();
+            let host = comps.next()?.to_string_lossy().into_owned();
+            let second = comps.next();
+            let harness = if comps.next().is_some() {
+                second?.to_string_lossy().into_owned()
+            } else {
+                String::new()
+            };
             Some(Session {
                 name: raw.file_stem()?.to_string_lossy().into_owned(),
-                host: within.iter().next()?.to_string_lossy().into_owned(),
+                host,
+                harness,
                 ext: cache.join(within).with_extension("txt"),
                 end: meta.modified().ok()?,
                 raw,
@@ -336,6 +512,7 @@ fn observe(
     opts: &mut Options,
     sessions: &[Session],
     grown: &[bool],
+    extra_dirs: &[String],
 ) -> Option<String> {
     for entry in fs::read_dir(store).into_iter().flatten().flatten() {
         let host = entry.file_name().to_string_lossy().into_owned();
@@ -352,12 +529,17 @@ fn observe(
     let mine = store.join(&opts.host).join("repos");
     let first = !mine.exists();
     let mut dirs = vec![opts.dir.clone()];
+    for d in extra_dirs {
+        if !d.is_empty() && !dirs.contains(d) {
+            dirs.push(d.clone());
+        }
+    }
     for (s, _) in sessions
         .iter()
         .zip(grown)
         .filter(|(s, grown)| s.host == opts.host && (first || **grown))
     {
-        let cwd = s.load().cwd;
+        let cwd = s.load(opts).cwd;
         if !cwd.is_empty() && !dirs.contains(&cwd) {
             dirs.push(cwd);
         }
@@ -534,20 +716,57 @@ impl Said {
     }
 }
 
+fn unquote(v: &[u8]) -> String {
+    let s = string(v, WHOLE);
+    if is_string(s.as_bytes()) {
+        string(s.as_bytes(), WHOLE)
+    } else {
+        s
+    }
+}
+
+fn is_ago_output(text: &str) -> bool {
+    text.trim_start().starts_with(MARK)
+        || text
+            .split_once("\nCommand output:\n")
+            .is_some_and(|(_, out)| out.trim_start().starts_with(MARK))
+}
+
+fn add_tool(said: &mut Said, name: &str, input: &[u8], double_encoded: bool) {
+    let decode = |v: &[u8]| if double_encoded { unquote(v) } else { string(v, WHOLE) };
+    let arg = |keys: &[&str]| keys.iter().map(|k| decode(member(input, k))).find(|a| !a.is_empty());
+    if WRITES.contains(&name)
+        && let Some(path) = arg(&WRITE_PATHS)
+    {
+        said.add("edit", &path);
+    } else if !arg(&["command", "CommandLine"]).is_some_and(|c| runs_ago(&c)) {
+        let arg = arg(&ARGS).unwrap_or_else(|| String::from_utf8_lossy(input).into_owned());
+        said.add("tool", &format!("{name} {arg}"));
+    }
+}
+
 fn events(record: &[u8]) -> Said {
     let mut said = Said::default();
     let (mut kind, mut text, mut role, mut subtype, mut message) =
         (String::new(), &b""[..], &b""[..], &b""[..], &b""[..]);
+    let (mut source, mut content, mut tool_calls, mut error) =
+        (&b""[..], &b""[..], &b""[..], &b""[..]);
     let (mut skip, mut side) = (false, false);
     for (key, v) in members(record) {
         match key {
-            b"time" | b"timestamp" => said.when = string(v, 64).split_whitespace().collect(),
+            b"time" | b"timestamp" | b"created_at" => {
+                said.when = string(v, 64).split_whitespace().collect()
+            }
             b"cwd" => said.cwd = string(v, WHOLE),
             b"kind" => kind = string(v, 64).split_whitespace().collect(),
             b"text" => text = v,
             b"type" => role = v,
             b"subtype" => subtype = v,
             b"message" => message = v,
+            b"source" => source = v,
+            b"content" => content = v,
+            b"tool_calls" => tool_calls = v,
+            b"error" => error = v,
             b"isMeta" | b"isCompactSummary" => skip |= v == b"true",
             b"isSidechain" => side = v == b"true",
             _ => {}
@@ -556,6 +775,59 @@ fn events(record: &[u8]) -> Said {
     if !kind.is_empty() {
         said.add(&kind, &string(text, WHOLE));
         return said;
+    }
+    match role {
+        b"\"USER_INPUT\"" => {
+            let raw = string(content, WHOLE);
+            let inner = raw
+                .split_once("<USER_REQUEST>")
+                .and_then(|(_, r)| r.split_once("</USER_REQUEST>"))
+                .map_or(raw.as_str(), |(b, _)| b);
+            said.add("user", inner);
+            return said;
+        }
+        b"\"SYSTEM_MESSAGE\"" => {
+            if source == b"\"SYSTEM\""
+                && let raw = string(content, WHOLE)
+                && let Some((_, msg)) = raw.split_once("[Message] ")
+                && !msg.contains("sender=system")
+                && let Some((_, body)) = msg.split_once("content=")
+            {
+                said.add("task", body.split_once("</SYSTEM_MESSAGE>").map_or(body, |(b, _)| b));
+            }
+            return said;
+        }
+        b"\"PLANNER_RESPONSE\"" => {
+            said.add("agent", &string(content, WHOLE));
+            for (_, call) in members(tool_calls) {
+                let name = string(member(call, "name"), 64);
+                if !name.is_empty() {
+                    add_tool(&mut said, &name, member(call, "args"), true);
+                }
+            }
+            return said;
+        }
+        b"\"GENERIC\"" => {
+            let raw = string(content, WHOLE);
+            let mut body = raw.as_str();
+            while let Some(rest) = body
+                .strip_prefix("Created At: ")
+                .or_else(|| body.strip_prefix("Completed At: "))
+                .and_then(|s| s.split_once('\n').map(|(_, r)| r))
+            {
+                body = rest;
+            }
+            if !is_ago_output(body) {
+                said.add("out", body);
+            }
+            said.add("out", &string(error, WHOLE));
+            return said;
+        }
+        b"\"CHECKPOINT\"" => {
+            said.add("compact", "compacted: what came before left the context");
+            return said;
+        }
+        _ => {}
     }
     let who = match role {
         b"\"assistant\"" => "agent",
@@ -593,20 +865,7 @@ fn events(record: &[u8]) -> Said {
             b"\"text\"" => speak(&mut said, string(member(block, "text"), WHOLE)),
             b"\"tool_use\"" => {
                 let (name, input) = (string(member(block, "name"), 64), member(block, "input"));
-                let arg = |keys: &[&str]| {
-                    keys.iter()
-                        .map(|k| string(member(input, k), WHOLE))
-                        .find(|a| !a.is_empty())
-                };
-                if WRITES.contains(&name.as_str())
-                    && let Some(path) = arg(&["file_path", "notebook_path"])
-                {
-                    said.add("edit", &path);
-                } else if !runs_ago(&string(member(input, "command"), WHOLE)) {
-                    let arg =
-                        arg(&ARGS).unwrap_or_else(|| String::from_utf8_lossy(input).into_owned());
-                    said.add("tool", &format!("{name} {arg}"));
-                }
+                add_tool(&mut said, &name, input, false);
             }
             b"\"tool_result\"" => {
                 let content = member(block, "content");
@@ -614,7 +873,7 @@ fn events(record: &[u8]) -> Said {
                 for (_, part) in members(content) {
                     text += &string(member(part, "text"), WHOLE);
                 }
-                if !text.starts_with(MARK) {
+                if !is_ago_output(&text) {
                     said.add("out", &text);
                 }
             }
@@ -643,7 +902,7 @@ struct Extract<'a> {
 }
 
 impl Session {
-    fn load(&self) -> Extract<'_> {
+    fn load(&self, opts: &Options) -> Extract<'_> {
         let data = fs::read(&self.ext).unwrap_or_default();
         let (mut cwd, mut edits) = (String::new(), Vec::new());
         for line in lines(&data) {
@@ -654,6 +913,11 @@ impl Session {
                 _ => {}
             }
         }
+        if cwd.is_empty()
+            && let Some(known) = opts.cwds.get(&(self.host.clone(), self.name.clone()))
+        {
+            cwd.clone_from(known);
+        }
         Extract {
             session: self,
             data,
@@ -663,7 +927,7 @@ impl Session {
     }
 
     fn asking(&self, opts: &Options) -> bool {
-        self.name == opts.asking
+        !opts.asking.is_empty() && self.name == opts.asking
     }
 
     fn id<'a>(&'a self, sessions: &[Session]) -> &'a str {
@@ -699,7 +963,12 @@ impl Extract<'_> {
             Ok(rest) if !home.as_os_str().is_empty() => format!("~/{}", rest.display()),
             _ => self.cwd.clone(),
         };
-        format!("@{}  {} · {dir}", self.session.id(sessions), self.age(opts))
+        let harness = if self.session.harness.is_empty() {
+            String::new()
+        } else {
+            format!("{} · ", self.session.harness)
+        };
+        format!("@{}  {harness}{} · {dir}", self.session.id(sessions), self.age(opts))
     }
 
     fn age(&self, opts: &Options) -> String {
@@ -841,7 +1110,7 @@ fn search(sessions: &[Session], opts: &Options, words: &[String]) -> Result<Stri
         .map(|w| w.to_ascii_lowercase().into_bytes())
         .collect();
     let found: Vec<Found> = each(sessions, |s| {
-        let extract = s.load();
+        let extract = s.load(opts);
         let upto = if s.asking(opts) {
             lines(&extract.data)
                 .filter(|l| l.kind == b"compact")
@@ -932,7 +1201,7 @@ fn search(sessions: &[Session], opts: &Options, words: &[String]) -> Result<Stri
                 .then(a.n.cmp(&b.n))
         });
         best.truncate(3);
-        let extract = f.session.load();
+        let extract = f.session.load(opts);
         let mut out = format!("{}\n", extract.head(sessions, opts));
         for line in lines(&extract.data).filter(|l| best.iter().any(|h| h.n == l.n)) {
             let text = String::from_utf8_lossy(line.text);
@@ -976,7 +1245,7 @@ fn tail(sessions: &[Session], opts: &Options) -> Result<String, String> {
         if shown.len() == opts.count {
             break;
         }
-        let extract = s.load();
+        let extract = s.load(opts);
         if s.asking(opts) || !extract.here(opts) {
             continue;
         }
@@ -1036,15 +1305,10 @@ fn resume(
     id: &str,
     mine: &Path,
     claude: &Path,
+    agy_roots: &[PathBuf],
 ) -> Result<String, String> {
     let session = named(sessions, id)?;
-    let own = session
-        .raw
-        .strip_prefix(mine)
-        .ok()
-        .map(|within| claude.join(within))
-        .filter(|path| path.is_file());
-    let cwd = session.load().cwd;
+    let cwd = session.load(opts).cwd;
     let trees = opts.repo(&session.host, &cwd).into_iter().flat_map(|repo| {
         let rest = cwd[repo.top.len()..].trim_start_matches(['/', '\\']);
         let here = opts
@@ -1068,6 +1332,28 @@ fn resume(
         .chain(trees)
         .find(|dir| dir.is_dir())
         .unwrap_or_else(|| PathBuf::from(&opts.dir));
+
+    if session.harness == "agy" {
+        if session.host != opts.host
+            || !agy_roots.iter().any(|r| r.join("brain").join(&session.name).is_dir())
+        {
+            let sid = session.id(sessions);
+            return Err(format!(
+                "{}:@{sid} is an agy session from another machine; read it with `ago @{sid}`",
+                session.host
+            ));
+        }
+        let mut run = Command::new("agy");
+        run.current_dir(&dir).arg("--resume").arg(&session.name);
+        return Err(format!("agy: {}", replace(run)));
+    }
+
+    let own = session
+        .raw
+        .strip_prefix(mine)
+        .ok()
+        .map(|within| claude.join(within))
+        .filter(|path| path.is_file());
 
     let mut run = Command::new("claude");
     run.current_dir(&dir)
@@ -1102,7 +1388,7 @@ fn replace(mut run: Command) -> io::Error {
 fn read(sessions: &[Session], opts: &Options, at: &str) -> Result<String, String> {
     let (id, want) = at.split_once(':').unwrap_or((at, ""));
     let session = named(sessions, id)?;
-    let extract = session.load();
+    let extract = session.load(opts);
     let mut out = format!("{MARK} {}\n", extract.head(sessions, opts));
     let show = |out: &mut String, line: &Line, max: usize| {
         let (kind, text) = (
