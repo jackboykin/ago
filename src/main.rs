@@ -20,11 +20,16 @@ ago: what earlier sessions said, and how long ago.
     ago                 the last sessions in this repository
     ago <words>         search this repository's sessions
     ago @<id>           outline one: what was asked, and its last reply
+    ago @<id> <words>   search within one session
     ago @<id>:<line>    one line whole, with its neighbors
+    ago @<id>:<a..b>    a range of lines whole (a.. or ..b too)
     ago -r @<id>        go on with a session in its harness, for people not agents
     ago -k              only keep this machine's sessions, as each turn ends
       -a                every repository
-      -n <count>        sessions to show (default 5)
+      -n <count>        results to show (default 5, 0 for all)
+      --kind <kinds>    only these kinds (comma-separated: user,agent,task,tool,out,edit,compact,note)
+      -t <when>         time window (30m, 12h, 7d, 4w, 2026-12-01, or start..end)
+      --tsv             tab-separated rows for scripts, rg, nu, duckdb, sqlite
       --hook agy        SessionStart hook wrapper for agy (reads stdin JSON)
 
 Search matches each argument anywhere in a line, in any letter case, so
@@ -109,7 +114,11 @@ struct Options {
     everywhere: bool,
     resume: bool,
     keep: bool,
-    count: usize,
+    tsv: bool,
+    limit: Option<usize>,
+    kinds: Vec<String>,
+    since: Option<SystemTime>,
+    until: Option<SystemTime>,
     asking: String,
     host: String,
     dir: String,
@@ -138,7 +147,11 @@ fn main() -> ExitCode {
         everywhere: false,
         resume: false,
         keep: false,
-        count: 5,
+        tsv: false,
+        limit: None,
+        kinds: Vec::new(),
+        since: None,
+        until: None,
         asking: String::new(),
         host: host(),
         dir: env::current_dir()
@@ -154,31 +167,54 @@ fn main() -> ExitCode {
         || dir("XDG_DATA_HOME", ".local/share").join("ago"),
         PathBuf::from,
     );
-    let cache = cache(&env::var_os("AGO_CACHE").map_or_else(
+    let cache_base = env::var_os("AGO_CACHE").map_or_else(
         || dir("XDG_CACHE_HOME", ".cache").join("ago"),
         PathBuf::from,
-    ));
+    );
+    let cache = cache(&cache_base);
 
     let mut words = Vec::new();
-    let mut hook = None;
+    let (mut hook, mut when) = (None, None);
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-a" => opts.everywhere = true,
             "-r" => opts.resume = true,
             "-k" => opts.keep = true,
+            "--tsv" => opts.tsv = true,
             "-n" => {
-                opts.count = args
-                    .next()
-                    .and_then(|n| n.parse().ok())
-                    .unwrap_or(opts.count)
+                if let Some(n) = args.next().and_then(|n| n.parse().ok()) {
+                    opts.limit = Some(n);
+                }
             }
+            "--kind" => {
+                if let Some(ks) = args.next() {
+                    opts.kinds.extend(
+                        ks.split(',')
+                            .map(|k| k.trim().to_ascii_lowercase())
+                            .filter(|k| !k.is_empty()),
+                    );
+                }
+            }
+            "-t" => when = args.next(),
             "--hook" => hook = args.next(),
             "-h" | "--help" => {
-                print!("{}", USAGE.replace("EXTRACTS", &cache.to_string_lossy()));
+                print!(
+                    "{}",
+                    USAGE.replace("EXTRACTS", &cache_base.join("current").to_string_lossy())
+                );
                 return ExitCode::SUCCESS;
             }
             _ => words.push(arg),
+        }
+    }
+    if let Some(spec) = when {
+        match parse_window(&spec, SystemTime::now()) {
+            Ok((s, u)) => (opts.since, opts.until) = (s, u),
+            Err(why) => {
+                eprintln!("ago: {why}");
+                return ExitCode::FAILURE;
+            }
         }
     }
     opts.asking = env::var("AGO_SELF")
@@ -229,6 +265,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let (sessions, grown) = derive(&store, &cache);
+    link_current(&cache_base, &cache);
     opts.root = observe(&store, &mut opts, &sessions, &grown, &new_cwds);
 
     if agy_hook {
@@ -249,9 +286,12 @@ fn main() -> ExitCode {
     let out = match at {
         Some(at) if opts.resume => resume(&sessions, &opts, at, &mine, &claude, &agy_roots),
         _ if opts.resume => Err("which session? ago -r @<id>".into()),
+        Some(at) if !at.contains(':') && words.len() > 1 => {
+            search(&sessions, &opts, &words[1..], Some(at))
+        }
         Some(at) => read(&sessions, &opts, at),
         None if words.is_empty() => tail(&sessions, &opts),
-        None => search(&sessions, &opts, &words),
+        None => search(&sessions, &opts, &words, None),
     };
     match out {
         Ok(out) => {
@@ -277,6 +317,28 @@ fn cache(base: &Path) -> PathBuf {
         }
     }
     base.join(mine)
+}
+
+#[cfg(unix)]
+fn link_current(base: &Path, cache: &Path) {
+    let Some(name) = cache.file_name() else {
+        return;
+    };
+    fs::create_dir_all(cache).ok();
+    let link = base.join("current");
+    if fs::read_link(&link).ok().as_deref() == Some(Path::new(name)) {
+        return;
+    }
+    let tmp = base.join(format!(".current.{}", std::process::id()));
+    fs::remove_file(&tmp).ok();
+    if std::os::unix::fs::symlink(name, &tmp).is_ok() && fs::rename(&tmp, &link).is_err() {
+        fs::remove_file(&tmp).ok();
+    }
+}
+
+#[cfg(not(unix))]
+fn link_current(_base: &Path, cache: &Path) {
+    fs::create_dir_all(cache).ok();
 }
 
 fn host() -> String {
@@ -610,6 +672,18 @@ impl Options {
             .filter(|r| r.host == host && under(dir, &r.top))
             .max_by_key(|r| r.top.len())
     }
+
+    fn want_kind(&self, kind: &[u8]) -> bool {
+        self.kinds.is_empty() || self.kinds.iter().any(|k| k.as_bytes() == kind)
+    }
+
+    fn count(&self, default: usize) -> usize {
+        match self.limit {
+            None => default,
+            Some(0) => usize::MAX,
+            Some(n) => n,
+        }
+    }
 }
 
 fn extend(s: &Session) -> io::Result<bool> {
@@ -930,6 +1004,10 @@ impl Session {
         !opts.asking.is_empty() && self.name == opts.asking
     }
 
+    fn in_window(&self, opts: &Options) -> bool {
+        opts.since.is_none_or(|s| self.end >= s) && opts.until.is_none_or(|u| self.end < u)
+    }
+
     fn id<'a>(&'a self, sessions: &[Session]) -> &'a str {
         let alone = |id: &str| {
             !sessions
@@ -1103,13 +1181,35 @@ struct Found<'a> {
     hits: Vec<Hit>,
 }
 
-fn search(sessions: &[Session], opts: &Options, words: &[String]) -> Result<String, String> {
+fn tsv_line(out: &mut String, id: &str, line: &Line) {
+    writeln!(
+        out,
+        "{id}\t{}\t{}\t{}\t{}",
+        line.n,
+        String::from_utf8_lossy(line.when),
+        String::from_utf8_lossy(line.kind),
+        String::from_utf8_lossy(line.text)
+    )
+    .ok();
+}
+
+fn search(
+    sessions: &[Session],
+    opts: &Options,
+    words: &[String],
+    target: Option<&str>,
+) -> Result<String, String> {
     let terms: Vec<Vec<u8>> = words
         .iter()
         .take(64)
         .map(|w| w.to_ascii_lowercase().into_bytes())
         .collect();
-    let found: Vec<Found> = each(sessions, |s| {
+    let one = target.map(|id| named(sessions, id)).transpose()?;
+    let scope: Vec<&Session> = one.map_or_else(
+        || sessions.iter().filter(|s| s.in_window(opts)).collect(),
+        |s| vec![s],
+    );
+    let found: Vec<Found> = each(&scope, |&s| {
         let extract = s.load(opts);
         let upto = if s.asking(opts) {
             lines(&extract.data)
@@ -1119,14 +1219,14 @@ fn search(sessions: &[Session], opts: &Options, words: &[String]) -> Result<Stri
         } else {
             usize::MAX
         };
-        if upto == 0 || !extract.here(opts) {
+        if upto == 0 || (one.is_none() && !extract.here(opts)) {
             return None;
         }
         let (mut count, mut holds, mut hits, mut low) =
             (0, vec![0usize; terms.len()], Vec::new(), Vec::new());
         for line in lines(&extract.data)
             .take_while(|l| l.n < upto)
-            .filter(|l| l.kind != b"cwd")
+            .filter(|l| l.kind != b"cwd" && opts.want_kind(l.kind))
         {
             count += 1;
             low.clear();
@@ -1183,14 +1283,25 @@ fn search(sessions: &[Session], opts: &Options, words: &[String]) -> Result<Stri
         })
         .collect();
     if got.is_empty() {
-        return Err(format!("no session here says {}", words.join(" or ")));
+        return Err(match one {
+            Some(s) => format!("@{} does not say {}", s.id(sessions), words.join(" or ")),
+            None => format!("no session here says {}", words.join(" or ")),
+        });
     }
     got.sort_by(|a, b| {
         b.0.total_cmp(&a.0)
             .then(b.1.cmp(&a.1))
             .then(b.2.session.end.cmp(&a.2.session.end))
     });
-    let shown = &got[..opts.count.min(got.len())];
+    let default = if opts.tsv { usize::MAX } else { 5 };
+    let shown = &got[..opts.count(default).min(got.len())];
+    let per_session = if one.is_some() {
+        opts.count(if opts.tsv { usize::MAX } else { 20 })
+    } else if opts.tsv {
+        usize::MAX
+    } else {
+        3
+    };
 
     let blocks = each(shown, |(_, _, f)| {
         let mut best: Vec<&Hit> = f.hits.iter().collect();
@@ -1200,10 +1311,27 @@ fn search(sessions: &[Session], opts: &Options, words: &[String]) -> Result<Stri
                 .then(a.rank.cmp(&b.rank))
                 .then(a.n.cmp(&b.n))
         });
-        best.truncate(3);
+        best.truncate(per_session);
+        let keep: HashSet<usize> = best.iter().map(|h| h.n).collect();
         let extract = f.session.load(opts);
-        let mut out = format!("{}\n", extract.head(sessions, opts));
-        for line in lines(&extract.data).filter(|l| best.iter().any(|h| h.n == l.n)) {
+        let sid = f.session.id(sessions);
+        let mut out = if opts.tsv {
+            String::new()
+        } else if one.is_some() {
+            format!(
+                "{MARK} {} of {} lines in {}\n",
+                keep.len(),
+                f.hits.len(),
+                extract.head(sessions, opts)
+            )
+        } else {
+            format!("{}\n", extract.head(sessions, opts))
+        };
+        for line in lines(&extract.data).filter(|l| keep.contains(&l.n)) {
+            if opts.tsv {
+                tsv_line(&mut out, sid, &line);
+                continue;
+            }
             let text = String::from_utf8_lossy(line.text);
             let low = text.to_ascii_lowercase();
             let at = terms
@@ -1227,60 +1355,122 @@ fn search(sessions: &[Session], opts: &Options, words: &[String]) -> Result<Stri
         out
     });
 
-    let mut out = format!(
-        "{MARK} {} of {} sessions that say {}\n",
-        shown.len(),
-        got.len(),
-        words.join(", ")
-    );
+    let mut out = if opts.tsv || one.is_some() {
+        String::new()
+    } else {
+        format!(
+            "{MARK} {} of {} sessions that say {}\n",
+            shown.len(),
+            got.len(),
+            words.join(", ")
+        )
+    };
     out.extend(blocks);
     Ok(out)
 }
 
 fn tail(sessions: &[Session], opts: &Options) -> Result<String, String> {
-    let mut newest: Vec<&Session> = sessions.iter().collect();
+    let mut newest: Vec<&Session> = sessions.iter().filter(|s| s.in_window(opts)).collect();
     newest.sort_by_key(|s| std::cmp::Reverse(s.end));
-    let mut shown = Vec::new();
+    let limit = opts.count(if opts.tsv { usize::MAX } else { 5 });
+    let mut picked = Vec::new();
     for s in newest {
-        if shown.len() == opts.count {
+        if picked.len() == limit {
             break;
         }
         let extract = s.load(opts);
         if s.asking(opts) || !extract.here(opts) {
             continue;
         }
-        let (mut asked, mut last, mut said) = (String::new(), String::new(), String::new());
-        for line in lines(&extract.data) {
-            match line.kind {
-                b"user" => {
-                    last = flat(&String::from_utf8_lossy(line.text), 200);
-                    if asked.is_empty() {
-                        asked.clone_from(&last);
+        if !opts.kinds.is_empty() {
+            let ns: Vec<usize> = lines(&extract.data)
+                .filter(|l| l.kind != b"cwd" && opts.want_kind(l.kind))
+                .map(|l| l.n)
+                .collect();
+            if !ns.is_empty() {
+                picked.push((extract, ns, String::new(), String::new(), String::new()));
+            }
+        } else if opts.tsv {
+            picked.push((extract, Vec::new(), String::new(), String::new(), String::new()));
+        } else {
+            let (mut asked, mut last, mut said) = (String::new(), String::new(), String::new());
+            for line in lines(&extract.data) {
+                match line.kind {
+                    b"user" => {
+                        last = flat(&String::from_utf8_lossy(line.text), 200);
+                        if asked.is_empty() {
+                            asked.clone_from(&last);
+                        }
                     }
+                    b"agent" => said = flat(&String::from_utf8_lossy(line.text), 300),
+                    _ => {}
                 }
-                b"agent" => said = flat(&String::from_utf8_lossy(line.text), 300),
-                _ => {}
+            }
+            if !asked.is_empty() {
+                picked.push((extract, Vec::new(), asked, last, said));
             }
         }
-        if !asked.is_empty() {
-            shown.push((extract, asked, last, said));
-        }
     }
-    if shown.is_empty() {
+    if picked.is_empty() {
         return Ok(String::new());
     }
-    let heads = each(&shown, |(extract, ..)| extract.head(sessions, opts));
-    let mut out = format!(
-        "{MARK} the last sessions here, newest first: the first and last thing asked (>) and the last reply (<). \
-         `ago <words>` searches every session here (-a: everywhere), `ago @id` outlines one, `ago @id:N` reads line N whole, `ago -h` tells the rest.\n"
-    );
-    for ((_, asked, last, said), head) in shown.iter().zip(heads) {
-        writeln!(out, "{head}\n  > {asked}").ok();
-        if last != asked {
-            writeln!(out, "  > {last}").ok();
+    if opts.tsv {
+        let mut out = String::new();
+        for (extract, ns, ..) in &picked {
+            let s = extract.session;
+            let sid = s.id(sessions);
+            if opts.kinds.is_empty() {
+                let root = opts.repo(&s.host, &extract.cwd).map_or("", |r| r.root.as_str());
+                writeln!(
+                    out,
+                    "{sid}\t{}\t{}\t{}\t{root}\t{}\t{}",
+                    s.host,
+                    s.harness,
+                    fmt_iso(s.end),
+                    extract.cwd,
+                    s.ext.display()
+                )
+                .ok();
+            } else {
+                let set: HashSet<usize> = ns.iter().copied().collect();
+                for line in lines(&extract.data).filter(|l| set.contains(&l.n)) {
+                    tsv_line(&mut out, sid, &line);
+                }
+            }
         }
-        if !said.is_empty() {
-            writeln!(out, "  < {said}").ok();
+        return Ok(out);
+    }
+    let heads = each(&picked, |(extract, ..)| extract.head(sessions, opts));
+    let mut out = if opts.kinds.is_empty() {
+        format!(
+            "{MARK} the last sessions here, newest first: the first and last thing asked (>) and the last reply (<). \
+             `ago <words>` searches every session here (-a: everywhere), `ago @id` outlines one, `ago @id:N` reads line N whole, `ago -h` tells the rest.\n"
+        )
+    } else {
+        format!("{MARK} {} sessions with {}\n", picked.len(), opts.kinds.join(", "))
+    };
+    for ((extract, ns, asked, last, said), head) in picked.iter().zip(heads) {
+        writeln!(out, "{head}").ok();
+        if !opts.kinds.is_empty() {
+            let set: HashSet<usize> = ns.iter().rev().take(5).copied().collect();
+            for line in lines(&extract.data).filter(|l| set.contains(&l.n)) {
+                writeln!(
+                    out,
+                    "  :{} {}  {}",
+                    line.n,
+                    String::from_utf8_lossy(line.kind),
+                    flat(&String::from_utf8_lossy(line.text), 240)
+                )
+                .ok();
+            }
+        } else {
+            writeln!(out, "  > {asked}").ok();
+            if last != asked {
+                writeln!(out, "  > {last}").ok();
+            }
+            if !said.is_empty() {
+                writeln!(out, "  < {said}").ok();
+            }
         }
     }
     Ok(out)
@@ -1389,15 +1579,49 @@ fn read(sessions: &[Session], opts: &Options, at: &str) -> Result<String, String
     let (id, want) = at.split_once(':').unwrap_or((at, ""));
     let session = named(sessions, id)?;
     let extract = session.load(opts);
-    let mut out = format!("{MARK} {}\n", extract.head(sessions, opts));
+    let sid = session.id(sessions);
+    let mut out = if opts.tsv {
+        String::new()
+    } else {
+        format!("{MARK} {}\n", extract.head(sessions, opts))
+    };
     let show = |out: &mut String, line: &Line, max: usize| {
-        let (kind, text) = (
+        writeln!(
+            out,
+            "  :{} {}  {}",
+            line.n,
             String::from_utf8_lossy(line.kind),
-            String::from_utf8_lossy(line.text),
-        );
-        writeln!(out, "  :{} {kind}  {}", line.n, flat(&text, max)).ok();
+            flat(&String::from_utf8_lossy(line.text), max)
+        )
+        .ok();
+    };
+    let whole = |out: &mut String, line: &Line| {
+        if opts.tsv {
+            tsv_line(out, sid, line);
+        } else {
+            writeln!(
+                out,
+                "  :{} {} {}\n{}",
+                line.n,
+                String::from_utf8_lossy(line.kind),
+                String::from_utf8_lossy(line.when),
+                String::from_utf8_lossy(line.text).replace('\x0b', "\n")
+            )
+            .ok();
+        }
     };
     if want.is_empty() {
+        if opts.tsv || !opts.kinds.is_empty() {
+            for line in lines(&extract.data).filter(|l| l.kind != b"cwd" && opts.want_kind(l.kind))
+            {
+                if opts.tsv {
+                    tsv_line(&mut out, sid, &line);
+                } else {
+                    show(&mut out, &line, 240);
+                }
+            }
+            return Ok(out);
+        }
         for line in lines(&extract.data).filter(|l| matches!(l.kind, b"user" | b"task")) {
             show(&mut out, &line, 200);
         }
@@ -1405,6 +1629,20 @@ fn read(sessions: &[Session], opts: &Options, at: &str) -> Result<String, String
             show(&mut out, &line, 600);
         }
         return Ok(out);
+    }
+    if let Some((a, b)) = want.split_once("..") {
+        let lo = if a.is_empty() { 1 } else { a.parse().map_err(|_| format!("{a} is not a line number"))? };
+        let hi = if b.is_empty() { usize::MAX } else { b.parse().map_err(|_| format!("{b} is not a line number"))? };
+        let mut found = false;
+        for line in lines(&extract.data)
+            .skip_while(|l| l.n < lo)
+            .take_while(|l| l.n <= hi)
+            .filter(|l| opts.want_kind(l.kind))
+        {
+            found = true;
+            whole(&mut out, &line);
+        }
+        return if found { Ok(out) } else { Err(format!("{sid} has no lines in {want}")) };
     }
     let want: usize = want
         .parse()
@@ -1414,26 +1652,83 @@ fn read(sessions: &[Session], opts: &Options, at: &str) -> Result<String, String
         .skip_while(|l| l.n + 2 < want)
         .take_while(|l| l.n <= want + 2)
     {
-        if line.n != want {
+        if line.n == want {
+            found = true;
+            whole(&mut out, &line);
+        } else if !opts.tsv {
             show(&mut out, &line, 160);
-            continue;
         }
-        found = true;
-        writeln!(
-            out,
-            "  :{} {} {}\n{}",
-            line.n,
-            String::from_utf8_lossy(line.kind),
-            String::from_utf8_lossy(line.when),
-            String::from_utf8_lossy(line.text).replace('\x0b', "\n")
-        )
-        .ok();
     }
-    if found {
-        Ok(out)
-    } else {
-        Err(format!("{} has no line {want}", session.id(sessions)))
+    if found { Ok(out) } else { Err(format!("{sid} has no line {want}")) }
+}
+
+fn parse_window(
+    spec: &str,
+    now: SystemTime,
+) -> Result<(Option<SystemTime>, Option<SystemTime>), String> {
+    match spec.split_once("..") {
+        Some((a, b)) => Ok((parse_bound(a, now, false)?, parse_bound(b, now, true)?)),
+        None => Ok((parse_bound(spec, now, false)?, None)),
     }
+}
+
+fn parse_bound(spec: &str, now: SystemTime, end: bool) -> Result<Option<SystemTime>, String> {
+    let s = spec.trim();
+    if s.is_empty() {
+        return Ok(None);
+    }
+    let mult = match s.as_bytes().last() {
+        Some(b'm') => Some(60u64),
+        Some(b'h') => Some(3600),
+        Some(b'd') => Some(86_400),
+        Some(b'w') => Some(604_800),
+        _ => None,
+    };
+    if let Some(m) = mult
+        && let Ok(n) = s[..s.len() - 1].parse::<u64>()
+    {
+        return Ok(Some(
+            now.checked_sub(Duration::from_secs(n.saturating_mul(m)))
+                .unwrap_or(UNIX_EPOCH),
+        ));
+    }
+    let p: Vec<i64> = s
+        .split('-')
+        .map(|x| x.parse::<i64>().map_err(|_| format!("bad time: {s}")))
+        .collect::<Result<_, _>>()?;
+    let days = match *p.as_slice() {
+        [y] => days_from_civil(y + i64::from(end), 1, 1),
+        [y, m @ 1..=12] if end => days_from_civil(y + i64::from(m == 12), if m == 12 { 1 } else { m as u32 + 1 }, 1),
+        [y, m @ 1..=12] => days_from_civil(y, m as u32, 1),
+        [y, m @ 1..=12, d @ 1..=31] => days_from_civil(y, m as u32, d as u32) + i64::from(end),
+        _ => return Err(format!("bad time: {s}")),
+    };
+    Ok(Some(
+        UNIX_EPOCH + Duration::from_secs(u64::try_from(days.saturating_mul(86_400)).unwrap_or(0)),
+    ))
+}
+
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = y - i64::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let (m, d) = (u64::from(m), u64::from(d));
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    era * 146_097 + (yoe * 365 + yoe / 4 - yoe / 100 + doy) as i64 - 719_468
+}
+
+fn fmt_iso(t: SystemTime) -> String {
+    let secs = t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let z = (secs / 86_400) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (d, m) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
+    let y = yoe as i64 + era * 400 + i64::from(m <= 2);
+    let r = secs % 86_400;
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", r / 3600, (r % 3600) / 60, r % 60)
 }
 
 fn cut(text: &str, max: usize) -> String {
